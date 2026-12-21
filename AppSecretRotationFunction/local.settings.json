@@ -1,0 +1,16 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "powershell",
+    "FUNCTIONS_WORKER_RUNTIME_VERSION": "7.4",
+    "ROTATION_SCHEDULE": "0 0 2 * * *",
+    "TARGET_APP_IDS": "00000000-0000-0000-0000-000000000000",
+    "KEY_VAULT_NAME": "<your-key-vault-name>",
+    "SECRET_VALIDITY_DAYS": "90",
+    "ROTATE_BEFORE_DAYS": "30",
+    "SECRET_DISPLAY_NAME_PREFIX": "auto-rotated-",
+    "KV_SECRET_NAME_PREFIX": "appsecret-",
+    "MANAGED_IDENTITY_CLIENT_ID": ""
+  }
+}

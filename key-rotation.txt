@@ -1,0 +1,290 @@
+IMPLEMENTATION PLAN: AUTOMATED KEY ROTATION FOR AZURE SECRETS / API TOKENS
+USING CYBERARK SECRETS MANAGER (SELF-HOSTED / PRIVILEGE CLOUD)
+=================================================================
+
+GOAL
+----
+Automate discovery, rotation, and distribution of Azure secrets (e.g. Storage
+Account keys, App Registration client secrets/certificates, Key Vault-stored
+secrets, SQL/service credentials) using CyberArk Secrets Manager, with CyberArk
+acting as the system of record and Azure resources auto-updated on rotation.
+
+-----------------------------------------------------------------------------
+PHASE 0 - PREREQUISITES / PLANNING
+-----------------------------------------------------------------------------
+1. Inventory all Azure secrets/API tokens in scope (Storage keys, App
+   Registration/Service Principal client secrets, SQL admin passwords, Key
+   Vault secrets, custom API tokens).
+2. Decide rotation model:
+   - CyberArk Central Policy Manager (CPM) rotates the secret directly in
+     Azure via a Central Credential Provider (CCP) / plugin, OR
+   - CyberArk stores/rotates the secret and syncs to Azure Key Vault via the
+     CyberArk Vault-to-Azure-Key-Vault synchronizer / Conjur-Azure integration.
+3. Confirm licensing/components available: Privilege Cloud or self-hosted
+   PAM, CPM, Central Credential Provider (CCP)/AAM, PSM (optional, for
+   session recording), Vault, PVWA.
+4. Identify an Azure AD tenant admin/owner to create the app registration
+   used by CyberArk to call Azure Resource Manager / Graph APIs.
+5. Define rotation frequency and approval workflow (e.g., 90 days, dual
+   control for production secrets).
+
+-----------------------------------------------------------------------------
+PHASE 1 - AZURE-SIDE SETUP (done in Azure Portal)
+-----------------------------------------------------------------------------
+1. Create a dedicated Azure AD App Registration ("CyberArk-Rotation-SPN"):
+   Azure Portal > Microsoft Entra ID > App registrations > New registration.
+2. Generate a client secret or certificate for this app (used only to
+   bootstrap CyberArk's access - this credential itself should later be
+   vaulted/rotated too).
+3. Assign RBAC roles to the app's service principal, scoped to least
+   privilege on the target resources:
+   - "Storage Account Key Operator Service Role" (for storage key rotation)
+   - "Key Vault Secrets Officer" / "Key Vault Administrator" (if syncing to
+     Key Vault)
+   - Custom role for App Registration credential management (Graph API
+     Application.ReadWrite.OwnedBy or similar), least privilege.
+4. If rotating Key Vault secrets: enable the target Key Vault's access
+   policy or RBAC for the CyberArk app/service principal.
+5. Note down: Tenant ID, Subscription ID, App (client) ID, Client
+   secret/cert thumbprint, and resource IDs of the secrets to rotate.
+
+-----------------------------------------------------------------------------
+PHASE 2 - CYBERARK PORTAL/GUI CONFIGURATION
+-----------------------------------------------------------------------------
+A. Onboard the Azure platform
+   1. Log in to PVWA (Password Vault Web Access) as a user with
+      Vault/Safes admin permissions.
+   2. Navigate to Administration > Platform Management.
+   3. Duplicate an existing "Azure" platform template (CyberArk ships
+      out-of-the-box platforms, e.g. "Azure App ID & Password" or
+      "Azure Key Vault") or import the Azure Secrets Rotation plugin package
+      from the CyberArk Marketplace if not already present.
+   4. Configure platform parameters: Tenant ID, connection component,
+      rotation script/plugin name, retry/timeout settings.
+   5. Activate the duplicated platform.
+
+B. Create a Safe to hold the Azure secrets
+   1. In PVWA: Policies > Safes > Add Safe (e.g. "Azure-Secrets-Prod").
+   2. Set Safe members: add the CPM service account with
+      "Manage Safe" and "Rotate Credentials" permissions; add
+      application/requester accounts with "Retrieve" only.
+   3. Configure Safe-level dual control / confirmation if required for
+      production secrets.
+
+C. Onboard the Azure secret as an Account
+   1. In PVWA: Accounts > Add Account (or bulk upload via Password Upload
+      Utility for many secrets).
+   2. Select Platform = the Azure platform created in step A.
+   3. Fill in account details:
+      - Address = management endpoint (management.azure.com) or Key Vault
+        URI.
+      - Username/Client ID = the App Registration client ID (or resource
+        identifier such as Storage Account name).
+      - Password/Secret = current secret value (client secret, storage key,
+        or leave blank if CyberArk will generate on first rotation).
+      - Extra properties: Subscription ID, Resource Group, Tenant ID,
+        Resource Type (StorageAccountKey / AppSecret / KeyVaultSecret).
+   4. Save the account into the Safe created in step B.
+   5. Verify connectivity: right-click account > "Verify" to confirm
+      CyberArk can authenticate against Azure using the bootstrap
+      credentials from Phase 1.
+
+D. Configure the rotation policy
+   1. Go to Policies > Master Policy (or a dedicated policy for this Safe).
+   2. Set "Password Change" = Active, and define change interval (e.g. every
+      90 days) matching the org's rotation SOP.
+   3. Enable "Automatic Password Verification" and "Automatic Password
+      Change" for the platform.
+   4. Configure "Password Change Notification" (email/SNMP/SIEM) so
+      Sentinel/ops teams are alerted on rotation success/failure.
+   5. If dual control is required, enable "Require Dual Control Password
+      Access Approval" and assign approvers.
+
+E. Assign the CPM to perform rotation
+   1. Ensure the Central Policy Manager (CPM) service account has network
+      line-of-sight to Azure endpoints (outbound HTTPS 443 to
+      management.azure.com / vault.azure.net / login.microsoftonline.com).
+   2. In the platform's connection component settings, confirm the rotation
+      script (e.g. AzureAccountRotation.dll/py plugin) is deployed on the CPM
+      server(s).
+   3. Trigger a manual "Change Password" test from PVWA on the onboarded
+      account to validate end-to-end rotation before relying on the
+      schedule.
+
+-----------------------------------------------------------------------------
+PHASE 3 - DOWNSTREAM SYNC / CONSUMERS
+-----------------------------------------------------------------------------
+1. If applications consume the secret via Azure Key Vault, configure
+   CyberArk's Key Vault synchronizer (or a scheduled Conjur/CCP push) to
+   write the newly rotated value into the corresponding Key Vault secret
+   right after CPM rotation succeeds.
+2. If applications retrieve secrets directly from CyberArk at runtime,
+   integrate them via Central Credential Provider (CCP) REST API or the
+   Conjur/Secretless Broker so they always pull the latest value instead of
+   caching it.
+3. Update any Azure Automation runbooks, Logic Apps, or CI/CD pipelines that
+   reference the old static secret to instead fetch it from CyberArk/Key
+   Vault at runtime.
+
+-----------------------------------------------------------------------------
+PHASE 4 - MONITORING, VALIDATION & DOCUMENTATION
+-----------------------------------------------------------------------------
+1. Enable CyberArk PTA (Privileged Threat Analytics) or SIEM integration
+   (e.g., forward CyberArk Vault/CPM logs to Microsoft Sentinel) to alert on
+   failed rotations.
+2. Set up a Sentinel analytics rule/workbook to monitor
+   "Password Change Failed" events from CyberArk syslog/CEF feed.
+3. Run a full rotation cycle end-to-end in a non-production Safe first;
+   confirm the Azure resource's new secret works and old one is invalidated
+   per Azure's overlap/grace period (important for Storage keys - rotate
+   key1/key2 alternately to avoid downtime).
+4. Document the rotation SOP, rollback procedure, and escalation contacts.
+5. Schedule periodic access reviews of the Safe membership and the Azure
+   app registration's RBAC assignments.
+
+-----------------------------------------------------------------------------
+SUMMARY OF CYBERARK PORTAL (PVWA) TASKS CHECKLIST
+-----------------------------------------------------------------------------
+[ ] Duplicate/import Azure platform in Platform Management
+[ ] Create dedicated Safe for Azure secrets
+[ ] Add Safe members (CPM account, requester accounts) with correct
+    permissions
+[ ] Onboard Azure secret as an Account under the Azure platform
+[ ] Verify account connectivity
+[ ] Configure Master Policy / rotation interval for the platform or Safe
+[ ] Enable automatic password change + verification
+[ ] Configure notifications for rotation success/failure
+[ ] (Optional) Enable dual control approval workflow
+[ ] Run manual "Change Password" test
+[ ] Confirm downstream sync (Key Vault / CCP) picks up new value
+
+-----------------------------------------------------------------------------
+ALTERNATIVE: LOGIC APP-OWNED ENTRA CLIENT SECRET ROTATION
+-----------------------------------------------------------------------------
+Rotate-secret.json is a resource-group ARM deployment template for an Azure
+Logic Apps Consumption workflow with a system-assigned managed identity.
+This alternative rotates one Entra application registration and publishes
+its new secret to one existing CyberArk PVWA account every 3 days. Deploy
+separate, uniquely named workflows for additional application/account pairs.
+Do not run CPM rotation or another rotator against the same account.
+
+The workflow uses managed identity for Microsoft Graph and Azure Key Vault.
+PVWA uses CyberArk username/password logon, NOT managed identity. Its API
+user's username and password are retrieved at runtime from two existing Key
+Vault secrets; neither credential is embedded in the deployment template.
+This implementation targets Azure public cloud and PVWA installations with
+CyberArk logon and the /PasswordVault/API REST interface. It does not use
+Privilege Cloud Identity OAuth or Conjur authentication.
+
+DEPLOYMENT AND PERMISSIONS
+1. Deploy Rotate-secret.json using Azure Portal > Deploy a custom template >
+   Build your own template in the editor. Supply the required parameters:
+   - logicAppName: unique workflow name; do not rename it after first use.
+   - applicationObjectId: application registration Object ID (not client ID
+     and not the enterprise application's service principal Object ID).
+   - keyVaultName: existing vault holding the PVWA API user's credentials.
+   - cyberArkUsernameSecretName and cyberArkPasswordSecretName: vault secret
+     names, not their values.
+   - cyberArkHost: trusted PVWA DNS hostname only, without scheme or path.
+   - cyberArkAccountId: the existing vaulted client-secret account ID.
+   Optional secretLifetimeDays defaults to 7; minimum is 5. Confirm the
+   target application's Entra credential policy allows the chosen lifetime.
+   Leave workflowState as Disabled for initial deployment.
+   Do NOT paste Rotate-secret.json into the Logic App designer's code view;
+   it is an ARM deployment template and code view rejects ARM-only members
+   such as minLength. To edit an existing Logic App in code view instead:
+   a. Disable the Logic App; enable Identity > System assigned and record its
+      Object (principal) ID for step 2.
+   b. Paste Rotate-secret.codeview.json into code view.
+   c. Replace every <placeholder> value in its bottom "parameters" section.
+      managedCredentialName must be unique per rotated application, such as
+      logicapp-<this Logic App name>, and must not change after first use.
+   d. Save, then complete steps 2-7 before enabling the Logic App.
+2. Record the managedIdentityPrincipalId deployment output. A tenant admin
+   must assign this service principal the Microsoft Graph APPLICATION
+   permission Application.ReadWrite.OwnedBy (an app-role assignment to the
+   Microsoft Graph service principal) and add it as an owner of the target
+   application registration. This is a Graph permission, not Azure RBAC;
+   Azure Contributor alone cannot add or remove application passwords.
+3. Grant the identity Key Vault Secrets User, scoped to the credential vault
+   or the two credential secrets, for RBAC-enabled vaults. With access-policy
+   vaults grant Secrets/Get instead. Key Vault management-plane Reader alone
+   is insufficient. Rotate the PVWA API user's vaulted logon credentials
+   independently.
+4. Give the PVWA API user only the required access to the target Safe/account,
+   including Update password value. Disable CPM automatic changes for this
+   account. Verify the account represents the correct application's client
+   secret, and consumers retrieve its current value from CyberArk.
+5. Ensure the Consumption workflow can reach Graph, Key Vault and PVWA over
+   trusted HTTPS with valid certificates. A private/on-premises-only PVWA
+   endpoint or private-endpoint-only Key Vault needs a network-enabled design
+   (for example Logic Apps Standard with VNet integration); this template
+   does not provision private connectivity or bypass TLS checks.
+6. Configure an Azure Monitor alert/action group for failed workflow runs
+   (RunsFailed metric) before enabling the workflow. Alert on missing
+   successful rotations too: a disabled workflow produces no failed runs.
+   Restrict deployment, workflow editing and run-history access.
+7. Test against a non-production application/account, then enable the Logic
+   App in the portal. Recurrence runs every 3 days; no fixed start date is
+   configured. The first recurrence can run immediately after enabling.
+   Trigger concurrency is 1; a rotation includes a persisted 24-hour wait.
+
+ORDERING, OVERLAP AND FAILURE SAFETY
+- Authenticate to PVWA, then snapshot existing application credentials.
+- Use Graph addPassword to generate a new secret and publish secretText with
+  PVWA POST /Accounts/{accountId}/Password/Update/. This updates the value
+  in CyberArk only; consumers must retrieve/reload that value themselves.
+- Close the PVWA session after the publication attempt, including failures.
+- Only after confirmed publication, wait 24 hours for consumers to reload.
+  Then remove snapshot credentials whose displayName exactly equals the
+  managedCredentialName deployment output (logicapp-<logicAppName>).
+  The new secret and unrelated/pre-existing credentials are left intact.
+  Initial adoption therefore does not remove the original manually created
+  secret; retire it manually after verified consumer migration.
+- Consumers must reload within 24 hours. The workflow does not confirm
+  consumer adoption and does not distribute secrets into App Service settings.
+- Credential-bearing HTTP actions have secure inputs/outputs; the secret
+  value is never emitted as a workflow or deployment output. Entra generates
+  the secret and only returns its value once.
+- Graph addPassword and removePassword and PVWA logon/logoff are not retried
+  automatically. Reads and publication retry transient errors with exponential
+  backoff. All exhausted failures result in a Failed workflow run, even if a
+  finally/logoff action succeeds.
+- If publishing fails or times out, DO NOT delete the new credential:
+  the write might already have reached CyberArk. No previous credential is
+  removed by that failed run. Inspect PVWA audit history and the app's
+  passwordCredentials metadata without exposing secret values, then reconcile.
+  A later successful rotation retires previous workflow-marked credentials.
+- If addPassword times out, its response (including secretText) may be lost.
+  Inspect the app for an orphan marked credential; the next successful
+  rotation can retire it safely after publication and overlap.
+- If cleanup fails, the new secret remains published but an older credential
+  may remain valid. Alert and reconcile. A cancelled run during the 24-hour
+  wait likewise leaves older credentials for a later successful cleanup.
+- Do not blindly resubmit a failed/completed run; doing so creates another
+  secret and can bypass the intended schedule. Permit only one workflow and
+  publisher for each target. Workflow deletion/recreation also changes its
+  system-assigned identity and requires permissions to be assigned again.
+- Default 7-day expiration is a recovery buffer, not a guarantee: prolonged
+  rotation failures can still cause consumer outages. Escalate before the
+  currently published secret expires. If emergency revocation is needed,
+  follow a separate incident-response procedure.
+
+VALIDATION BEFORE PRODUCTION
+[ ] Deploy disabled; assign identity permissions and application ownership
+[ ] Confirm actual PVWA version supports CyberArk logon and Password/Update
+[ ] Verify both Key Vault secrets can be read without logging their values
+[ ] Rotate a non-production app and authenticate using the vaulted new secret
+[ ] Confirm no old managed credential is removed before publication + 24h
+[ ] Confirm only workflow-marked snapshot credentials are removed after 24h
+[ ] Confirm unrelated credentials are preserved, including initial bootstrap
+[ ] Test denied PVWA writes: run fails and existing credentials remain valid
+[ ] Test Graph/Key Vault permission failures and failed-run notifications
+[ ] Verify consumers reload within 24h and disable competing CPM rotation
+
+REFERENCES
+https://learn.microsoft.com/azure/logic-apps/authenticate-with-managed-identity
+https://learn.microsoft.com/graph/api/application-addpassword?view=graph-rest-1.0
+https://learn.microsoft.com/graph/api/application-removepassword?view=graph-rest-1.0
+https://learn.microsoft.com/azure/templates/microsoft.logic/2019-05-01/workflows
+https://docs.cyberark.com/privilege-cloud-standard/latest/en/content/webservices/changecredentialsinvault.htm
