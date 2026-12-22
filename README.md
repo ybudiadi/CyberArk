@@ -12,7 +12,9 @@ The primary workflow is
 
 The recurrence trigger starts one run every three days in UTC. Each run
 iterates through the application entries in `Init_Applications`, with up to
-five applications processed concurrently.
+five applications processed concurrently. Before the loop, it retrieves the
+shared Graph authenticator client secret from Key Vault using managed identity.
+If that read fails, no application rotation starts.
 
 For each application, the workflow:
 
@@ -39,7 +41,7 @@ For each application, the workflow:
 
 | System | Authentication |
 |---|---|
-| Microsoft Graph | Workflow parameters `tenantId`, `appId`, and `secretValue` using `ActiveDirectoryOAuth` |
+| Microsoft Graph | `ActiveDirectoryOAuth` with `tenantId`, `appId`, and a client secret read from Key Vault |
 | Azure Key Vault | Logic App system-assigned managed identity |
 | PVWA/Privilege Cloud | CyberArk API username and password retrieved from Key Vault |
 
@@ -52,23 +54,55 @@ The Logic App managed identity must have access to:
 
 - write the target Key Vault secret;
 - read the two CyberArk PVWA API credential secrets;
-- the public-cloud Key Vault audience `https://vault.azure.net`.
+- read the Graph authenticator secret in the configured credential vault.
 
-Store the PVWA API credentials in Key Vault rather than in the workflow
-definition or application array.
+Store the Graph authenticator secret and PVWA API credentials in Key Vault,
+not in the workflow definition or application array. The managed identity
+uses the public-cloud Key Vault audience `https://vault.azure.net`.
 
 ## Configuration
 
-Replace placeholders in `definition.parameters` and `Init_Applications`.
+Replace the non-secret placeholders in the outer `parameters` section and
+`Init_Applications`. Values in the outer `parameters` section override
+defaults in `definition.parameters`.
 
 ### Workflow parameters
 
 - `tenantId`: Microsoft Entra tenant ID used for Graph authentication.
 - `appId`: client ID of the authenticator application.
-- `secretValue`: secure client secret for the authenticator application.
+- `graphCredentialVaultName`: name of the Key Vault containing the Graph
+  authenticator's client secret, without a scheme or DNS suffix.
+- `graphCredentialSecretName`: Key Vault secret name containing that client
+  secret value (not the secret's ID).
 
-Configure `secretValue` as a secure workflow parameter at deployment or
-configuration time. Do not commit a real secret value to source control.
+Store the Graph client secret value in the configured vault before enabling
+the workflow. The same credential is used for all configured applications.
+The workflow does not rotate this bootstrap credential itself; manage its
+rotation separately and avoid configuring its vault secret as a target
+`secretName`. Do not commit the value to source control.
+
+### Azure portal code view
+
+This file is for a **Consumption** logic app's code view; it is not an ARM
+deployment template or a Standard logic app workflow file.
+
+1. Back up the existing workflow definition and parameters, and disable the
+   workflow before replacing them.
+2. In the Consumption logic app, open **Development Tools > Logic app code
+   view**. Replace the existing JSON with the contents of
+   [Secret-rotation-KeyVault.json](./Secret-rotation-KeyVault.json).
+3. Replace the outer parameter values and the placeholders in
+   `Init_Applications`. The outer parameter entries use `value`; their types
+   are declared under `definition.parameters`.
+4. Save and ensure the Graph authenticator client secret is stored in the
+   configured Key Vault. Never save a real secret in this repository. The
+   former `secretValue` workflow parameter is no longer used.
+5. Confirm the managed identity and permissions, then test in a non-production
+   environment before enabling the schedule.
+
+If saving still fails, capture the complete Azure portal validation error
+without including credentials. JSON syntax validation alone does not validate
+the workflow against the Logic Apps service.
 
 ### Application array fields
 
@@ -92,16 +126,17 @@ Before enabling the workflow:
 1. Create or identify the target Entra applications and record their client
    IDs.
 2. Create a Key Vault and the target application secret names.
-3. Grant the Logic App managed identity Key Vault Secret read/write permissions.
+3. Grant the Logic App managed identity permission to read the Graph
+   authenticator and PVWA credential secrets and write the target secrets.
 4. Store the PVWA/Privilege Cloud API username and password as Key Vault
    secrets.
 5. Create or identify one CyberArk vaulted account per target application.
 6. Confirm the PVWA API user can update those account passwords.
 7. Create an authenticator Entra application with Graph password-credential
-   permissions and a secure client secret.
+   permissions, and securely store its client secret in the configured vault.
 8. Make the authenticator owner of, or otherwise authorize it for, each target
    application.
-9. Replace all placeholders and configure `secretValue` securely.
+9. Replace all placeholders with the relevant resource and secret names.
 10. Disable the workflow for initial testing, run manually once, and inspect
     every action before enabling the recurrence trigger.
 
@@ -115,16 +150,18 @@ Network requirements include HTTPS connectivity from the Logic App to:
 
 The main chain is:
 
-`Add_new_client_secret`
+`Get_Graph_client_secret`
+-> `Add_new_client_secret`
 -> `Store_secret_in_Key_Vault`
 -> `Get_PVWA_username` and `Get_PVWA_password`
 -> `PVWA_logon`
 -> `Publish_to_CyberArk`
--> `PVWA_logoff`
--> Graph credential inventory and cleanup
+-> `PVWA_logoff` and Graph credential inventory/cleanup (separate branches)
 
 Important failure characteristics:
 
+- If the Graph authenticator secret cannot be read, the application loop does
+  not run.
 - Secret creation and the CyberArk update do not retry automatically. This
   avoids duplicate Graph credentials and ambiguous repeated CyberArk writes.
 - If Key Vault publication fails, the workflow does not publish or clean up
