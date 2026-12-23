@@ -8,9 +8,44 @@ credentials.
 The primary workflow is
 [Secret-rotation-KeyVault.json](./Secret-rotation-KeyVault.json).
 
+For Logic Apps Standard on a Workflow Service Plan, see
+[Secret-rotation-Standard.json](./Secret-rotation-Standard.json) and its
+[parameter values](./Secret-rotation-Standard.parameters.json). These are
+workflow files, not a deployment template or a provisioned hosting plan.
+
+### Logic Apps Standard setup
+
+1. Create a Logic Apps Standard app on a Workflow Service Plan with its
+   required storage account. Create a **stateful** workflow. Keep its trigger
+   disabled until configuration and cutover checks are complete.
+2. In a Standard project, place the contents of
+   `Secret-rotation-Standard.json` in the workflow folder as `workflow.json`.
+   Put the contents of `Secret-rotation-Standard.parameters.json` in the
+   project-root `parameters.json`; merge the entries if that file already
+   contains parameters. In Azure portal, use the Standard app's **Parameters**
+   editor for these entries instead.
+3. Replace the parameter placeholders and the `Init_Applications` entries.
+   The four parameters are non-secret; the Graph secret value remains in Key
+   Vault. Configure the Standard app's managed identity to read that secret,
+   read the PVWA credentials, and write the target Key Vault secrets.
+4. Verify connectivity, OAuth credentials, PVWA permissions, and secure
+   inputs/outputs. Test with separate non-production applications, vaults, and
+   CyberArk accounts before cutover.
+5. Disable the Consumption workflow and wait for its active runs to finish
+   before enabling Standard against the same targets. Verify the next scheduled
+   run and secret expiration; the existing trigger history isn't migrated.
+
+Microsoft's
+[export guidance](https://learn.microsoft.com/en-us/azure/logic-apps/export-from-consumption-to-standard-logic-app)
+states that Standard ignores exported trigger concurrency settings. Although
+the definition retains `runs: 1`, do not rely on it to prevent overlapping
+rotations; validate an independent concurrency safeguard before production.
+Do not run both workflows against the same targets concurrently. This file
+has not been validated against a deployed Standard runtime.
+
 ## Workflow behavior
 
-The recurrence trigger starts one run every three days in UTC. Each run
+The recurrence trigger starts one run every 90 days in UTC. Each run
 iterates through the application entries in `Init_Applications`, with up to
 five applications processed concurrently. Before the loop, it retrieves the
 shared Graph authenticator client secret from Key Vault using managed identity.
@@ -20,7 +55,8 @@ For each application, the workflow:
 
 1. Creates a credential in the Entra application registration through Microsoft
    Graph `POST /v1.0/applications(appId='{clientId}')/addPassword`.
-2. Requests a seven-day lifetime, creating overlap for secret consumers.
+2. Requests a 94-day lifetime, providing approximately four days of overlap
+   with the next scheduled rotation when runs occur on time.
 3. Stores the plaintext secret in an Azure Key Vault secret with:
    - the Entra application ID as a tag;
    - the Microsoft Graph credential key ID as a tag;
@@ -36,6 +72,35 @@ For each application, the workflow:
 8. Retrieves the application's password credentials.
 9. Removes only expired credentials whose display name starts with
    `logicapp-rotated-`, excluding the newly created key ID.
+
+### Flowchart
+
+```mermaid
+flowchart TD
+    Start["Every 90 days (UTC)"] --> Init["Initialize application list"]
+    Init --> GraphSecret["Read Graph client secret from Key Vault<br/>using managed identity"]
+    GraphSecret -->|Success| Loop["For each application<br/>up to five in parallel"]
+    GraphSecret -->|Failure| Stop["Application loop does not run"]
+
+    subgraph PerApp["For each application"]
+        Create["Create 94-day Entra client secret<br/>using Microsoft Graph"] --> Store["Store new secret in Key Vault<br/>using managed identity"]
+        Store --> Username["Read PVWA username from Key Vault"]
+        Store --> Password["Read PVWA password from Key Vault"]
+        Username --> Logon["Log on to PVWA / Privilege Cloud"]
+        Password --> Logon
+        Logon --> Publish["Update CyberArk account password"]
+        Publish -->|Succeeded, failed, timed out, or skipped| Logoff["Attempt PVWA logoff"]
+        Publish -->|Succeeded| GetApp["Get application credentials from Graph"]
+        GetApp --> Filter["Filter expired logicapp-rotated credentials"]
+        Filter --> Remove["Remove matching credentials one at a time"]
+    end
+
+    Loop --> Create
+```
+
+The two Key Vault credential reads run in parallel. PVWA logoff and Graph
+cleanup are separate branches; cleanup starts only after successful CyberArk
+publication and does not wait for logoff.
 
 ## Authentication
 
@@ -62,9 +127,10 @@ uses the public-cloud Key Vault audience `https://vault.azure.net`.
 
 ## Configuration
 
-Replace the non-secret placeholders in the outer `parameters` section and
-`Init_Applications`. Values in the outer `parameters` section override
-defaults in `definition.parameters`.
+For Consumption, replace the non-secret placeholders in the outer `parameters`
+section and `Init_Applications`. Values in the outer `parameters` section
+override defaults in `definition.parameters`. Standard uses its project-root
+`parameters.json` instead, as described above.
 
 ### Workflow parameters
 
@@ -140,6 +206,13 @@ Before enabling the workflow:
 10. Disable the workflow for initial testing, run manually once, and inspect
     every action before enabling the recurrence trigger.
 
+Confirm the Entra application's credential policy permits the 94-day
+lifetime. When changing an existing deployment from the previous seven-day
+lifetime, ensure a successful rotation creates and publishes a 94-day
+credential before the currently active credential expires; changing the
+schedule does not extend existing credentials. Check the actual next trigger
+time after deployment.
+
 Network requirements include HTTPS connectivity from the Logic App to:
 
 - `graph.microsoft.com`;
@@ -193,8 +266,8 @@ handling in the relevant actions.
 
 - Never commit tenant IDs, client secrets, Key Vault values, PVWA credentials,
   or CyberArk account IDs intended to be confidential.
-- Keep the three-day cadence and use a secret lifetime with sufficient
-  overlap. The current default is seven days.
+- Keep the 90-day cadence and use a secret lifetime with sufficient
+  overlap. The configured lifetime is 94 days.
 - Limit the Graph authenticator to the minimum required applications and
   permissions.
 - Limit Key Vault access to the workflow managed identity and required
